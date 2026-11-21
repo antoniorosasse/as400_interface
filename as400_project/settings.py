@@ -2,6 +2,7 @@
 import os
 import sys
 from pathlib import Path
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -12,7 +13,14 @@ LOG_DIR.mkdir(exist_ok=True)
 load_dotenv(BASE_DIR / '.env')
 
 # ==================== SEGURANÇA ====================
-SECRET_KEY = os.getenv('SECRET_KEY', 'django-insecure-...')
+# Sem valor padrao de proposito: com um default publico o app sobe normal e a
+# chave fica no git, o que permite forjar sessao e token CSRF sem ninguem ver.
+SECRET_KEY = os.getenv('SECRET_KEY')
+if not SECRET_KEY:
+    raise ImproperlyConfigured(
+        'SECRET_KEY nao definida. Copie .env.example para .env e preencha '
+        'SECRET_KEY com uma chave longa e aleatoria.'
+    )
 DEBUG = os.getenv('DEBUG', 'False') == 'True'
 ALLOWED_HOSTS = os.getenv('ALLOWED_HOSTS', '').split(',')
 

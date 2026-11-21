@@ -5,11 +5,13 @@ import logging
 from django.conf import settings
 from .pool import pool
 from .contexto import get_conversa, limpar_conversa
+from .validators import validar_sql_gerado
 
 # Importar a nova API da OpenAI
 from openai import OpenAI
 
 logger = logging.getLogger(__name__)
+
 
 # Configurar o cliente OpenAI
 client = OpenAI(
@@ -221,12 +223,12 @@ def gerar_sql_com_contexto(pergunta, contexto, historico):
         sql = re.sub(r'```\n?', '', sql)
         sql = sql.strip()
         
-        # Verificar se é um SELECT
-        if not sql.upper().startswith('SELECT'):
-            logger.warning(f"⚠️ SQL não é SELECT: {sql[:100]}")
+        # Validacao: um comando SELECT sobre tabela permitida
+        sql_valido, motivo = validar_sql_gerado(sql)
+        if sql_valido is None:
+            logger.warning(f"SQL recusado ({motivo}): {sql[:100]}")
             return None
-            
-        return sql
+        return sql_valido
         
     except Exception as e:
         logger.error(f"❌ Erro ao gerar SQL: {e}", exc_info=True)
@@ -354,12 +356,12 @@ def gerar_sql(pergunta):
         sql = re.sub(r'```\n?', '', sql)
         sql = sql.strip()
         
-        # Verificar se é um SELECT
-        if not sql.upper().startswith('SELECT'):
-            logger.warning(f"⚠️ SQL não é SELECT: {sql[:100]}")
+        # Validacao: um comando SELECT sobre tabela permitida
+        sql_valido, motivo = validar_sql_gerado(sql)
+        if sql_valido is None:
+            logger.warning(f"SQL recusado ({motivo}): {sql[:100]}")
             return None
-            
-        return sql
+        return sql_valido
         
     except Exception as e:
         logger.error(f"❌ Erro ao gerar SQL: {e}", exc_info=True)
@@ -371,6 +373,13 @@ def executar_sql(sql):
     Executa uma consulta SQL no AS/400 e retorna os dados.
     """
     try:
+        # Segunda barreira: mesmo que outro caminho chegue aqui sem passar por
+        # gerar_sql/gerar_sql_com_contexto, o SQL e validado de novo.
+        sql, motivo = validar_sql_gerado(sql)
+        if sql is None:
+            logger.warning(f"SQL recusado na execucao ({motivo})")
+            return {"erro": "Consulta nao permitida: {}".format(motivo)}
+
         conn = pool.get_connection()
         stmt = conn.createStatement()
         stmt.setFetchSize(2000)  # Aumentar fetch size para 2000

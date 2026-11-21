@@ -15,6 +15,7 @@ from django.urls import reverse
 
 from . import auth_backend, views
 from .context_processors import url_portfolio
+from .validators import validar_sql_gerado
 
 
 class _FakeMetaData:
@@ -439,5 +440,131 @@ class LinksDoSiteTests(TestCase):
         # a lista de pessoas continua no menu, agora como "Pessoas"
         self.assertIn(f'href="{reverse("home")}"', html)
         self.assertIn('> Pessoas', html)
+
+
+class ValidarSqlGeradoTests(SimpleTestCase):
+    """O SQL gerado pelo LLM nao pode sair de PESSOAS/CEPSGEN.
+
+    O chat executa na mesma conexao do pool usada para INSERT/UPDATE (com as
+    credenciais de escrita do ERP), entao o filtro aqui e a unica barreira
+    entre a pergunta e o resto das tabelas do AS/400.
+    """
+
+    SQLS_PERMITIDOS = [
+        'SELECT * FROM AROSASSE1.PESSOAS',
+        'select nomecompl from pessoas fetch first 10 rows only',
+        'SELECT P.NOMECOMPL, C.CEP FROM AROSASSE1.PESSOAS P '
+        'JOIN AROSASSE1.CEPSGEN C ON C.CEP = P.CEP',
+        'SELECT COUNT(*) FROM AROSASSE1.CEPSGEN;',
+    ]
+
+    def test_selects_das_tabelas_do_app_passam(self):
+        for sql in self.SQLS_PERMITIDOS:
+            with self.subTest(sql=sql):
+                limpo, motivo = validar_sql_gerado(sql)
+                self.assertIsNotNone(limpo, motivo)
+                self.assertIsNone(motivo)
+                self.assertFalse(limpo.endswith(';'))
+
+    def test_tabela_fora_do_app_e_recusada(self):
+        limpo, motivo = validar_sql_gerado('SELECT * FROM QGPL.QAQQINI')
+        self.assertIsNone(limpo)
+        self.assertIn('tabela nao permitida', motivo)
+
+    def test_schema_diferente_mesmo_com_nome_conhecido_e_recusado(self):
+        limpo, motivo = validar_sql_gerado('SELECT * FROM OUTRO.PESSOAS')
+        self.assertIsNone(limpo)
+        self.assertIn('tabela nao permitida', motivo)
+
+    def test_join_com_tabela_de_fora_e_recusado(self):
+        limpo, motivo = validar_sql_gerado(
+            'SELECT * FROM AROSASSE1.PESSOAS P JOIN QGPL.QAQQINI Q ON 1 = 1'
+        )
+        self.assertIsNone(limpo)
+        self.assertIn('tabela nao permitida', motivo)
+
+    def test_dois_comandos_sao_recusados(self):
+        limpo, motivo = validar_sql_gerado(
+            'SELECT * FROM AROSASSE1.PESSOAS; DELETE FROM AROSASSE1.PESSOAS'
+        )
+        self.assertIsNone(limpo)
+        self.assertIn('mais de um comando', motivo)
+
+    def test_delete_update_insert_e_drop_sao_recusados(self):
+        for sql in (
+            'DELETE FROM AROSASSE1.PESSOAS',
+            'UPDATE AROSASSE1.PESSOAS SET STATUS = 9',
+            'INSERT INTO AROSASSE1.PESSOAS (CPF) VALUES (1)',
+            'DROP TABLE AROSASSE1.PESSOAS',
+        ):
+            with self.subTest(sql=sql):
+                limpo, motivo = validar_sql_gerado(sql)
+                self.assertIsNone(limpo)
+                self.assertIn('comecar com SELECT', motivo)
+
+    def test_comentario_nao_esconde_tabela(self):
+        limpo, motivo = validar_sql_gerado(
+            'SELECT * FROM AROSASSE1.PESSOAS /* so pessoas */ '
+            'UNION SELECT * FROM QGPL.QAQQINI'
+        )
+        self.assertIsNone(limpo)
+        self.assertIn('tabela nao permitida', motivo)
+
+    def test_sql_vazio_e_recusado(self):
+        for sql in (None, '', '   \n '):
+            with self.subTest(sql=sql):
+                limpo, motivo = validar_sql_gerado(sql)
+                self.assertIsNone(limpo)
+                self.assertEqual(motivo, 'SQL vazio')
+
+
+class CriarPessoaDataNascimentoTests(TestCase):
+    """Data de nascimento invalida nao pode ser gravada como a data de hoje.
+
+    Antes o try/except de criar_pessoa trocava qualquer data que o driver
+    recusasse por date.today(): o ERP ganhava uma data de nascimento falsa e
+    ninguem era avisado. Agora o POST volta com erro e o pool nao e tocado.
+    """
+
+    def setUp(self):
+        usuario = User.objects.create_user('teste_data_nasc', password='senha-teste-123')
+        self.client.force_login(usuario)
+
+    def _post(self, data_nasc):
+        return self.client.post(reverse('criar_pessoa'), {
+            'cpf': '52998224725',
+            'nomecompl': 'Fulano de Teste',
+            'email': '',
+            'telefone': '47999999999',
+            'data_nasc': data_nasc,
+            'status': 'A',
+            'cep': '89201000',
+            'numero': '100',
+            'endereco': 'Rua de Teste',
+            'complemento': '',
+        })
+
+    def test_data_impossivel_volta_com_erro_e_sem_tocar_no_erp(self):
+        with patch.object(views.pool, 'get_connection') as get_connection:
+            resposta = self._post('1990-13-01')
+        self.assertEqual(resposta.status_code, 200)
+        self.assertContains(resposta, 'Data de nascimento invalida')
+        get_connection.assert_not_called()
+
+    def test_data_em_formato_brasileiro_volta_com_erro(self):
+        # O form manda AAAA-MM-DD (input type=date); dd/mm/aaaa e POST manual.
+        with patch.object(views.pool, 'get_connection') as get_connection:
+            resposta = self._post('01/02/1990')
+        self.assertEqual(resposta.status_code, 200)
+        self.assertContains(resposta, 'Data de nascimento invalida')
+        get_connection.assert_not_called()
+
+    def test_converter_data_nasc_nao_cai_para_hoje(self):
+        data_java, erro = views.converter_data_nasc('1990-13-01')
+        self.assertIsNone(data_java)
+        self.assertIn('invalida', erro)
+
+    def test_converter_data_nasc_vazia_devolve_none_sem_erro(self):
+        self.assertEqual(views.converter_data_nasc(''), (None, None))
 
 

@@ -89,10 +89,7 @@ Este repositório contém **duas partes**:
     +-- lib/
     |   +-- README.md               # Instrucoes pra baixar jt400.jar
     +-- conecta_as400.py            # Script de teste de conexao
-    +-- teste_ibm_db.py             # Teste com ibm_db
-    +-- teste_jaydebeapi.py         # Teste com JayDeBeApi
-    +-- teste_jpype.py              # Teste com JPype
-    +-- teste_jt400.py              # Teste com jt400
+    +-- teste_jpype.py              # Teste manual de conexao (mesmo driver do app)
     +-- manage.py
     +-- requirements.txt
     +-- runtime.txt
@@ -274,10 +271,11 @@ remoto, senha errada, usuário inexistente, espelho, alias ausente e
 cnpj). O pool JDBC e o Postgres do cnpj são mockados — nenhum teste toca o
 AS/400 real nem o banco de usuários.
 
-Os arquivos `teste_*.py` na raiz são scripts **manuais** de teste de conexão com
-o AS/400 usando diferentes bibliotecas (ibm_db, JayDeBeApi, JPype, jt400).
-Servem pra diagnosticar qual driver funciona melhor em cada ambiente e não
-fazem parte da suite.
+O `teste_jpype.py` na raiz é um script **manual** de teste de conexão com o
+AS/400 que usa o mesmo driver do runtime (JPype + `lib/jt400.jar`), então o
+resultado dele reflete o que a aplicação faz. Não faz parte da suite. Os
+antigos `teste_ibm_db.py`, `teste_jaydebeapi.py` e `teste_jt400.py` foram
+removidos: testavam drivers que o app não usa e só davam diagnóstico falso.
 
 ## Sobre o `ceps-api/`
 

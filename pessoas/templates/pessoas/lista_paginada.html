@@ -88,6 +88,15 @@
     </div>
 </div>
 
+{% if avisos %}
+<div class="alert alert-warning d-flex align-items-center gap-2" role="alert">
+    <i class="fas fa-exclamation-triangle"></i>
+    <div>
+        {% for aviso in avisos %}<div>{{ aviso }}</div>{% endfor %}
+    </div>
+</div>
+{% endif %}
+
 <!-- ========================================== -->
 <!-- ORDENAÇÃO (BOTÕES RESPONSIVOS)            -->
 <!-- ========================================== -->

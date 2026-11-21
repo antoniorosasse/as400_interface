@@ -167,6 +167,7 @@ def pessoas_paginadas(request):
         # ---------- WHERE (filtros) ----------
         where_parts = []
         params = []
+        avisos = []
         if nome:
             where_parts.append("UPPER(NOMECOMPL) LIKE ?")
             params.append(f"%{nome.upper()}%")
@@ -185,17 +186,21 @@ def pessoas_paginadas(request):
         if data_nasc_inicio:
             try:
                 dt = datetime.strptime(data_nasc_inicio, '%Y-%m-%d').date()
+            except ValueError:
+                # Sem aviso o usuario acha que filtrou por data e recebe a
+                # lista inteira (ou exporta CSV com escopo errado).
+                avisos.append('Data Nasc (inicio) invalida: {} - filtro ignorado.'.format(data_nasc_inicio))
+            else:
                 where_parts.append("DATA_NASC >= ?")
                 params.append(dt)
-            except:
-                pass
         if data_nasc_fim:
             try:
                 dt = datetime.strptime(data_nasc_fim, '%Y-%m-%d').date()
+            except ValueError:
+                avisos.append('Data Nasc (fim) invalida: {} - filtro ignorado.'.format(data_nasc_fim))
+            else:
                 where_parts.append("DATA_NASC <= ?")
                 params.append(dt)
-            except:
-                pass
 
         where_clause = " WHERE " + " AND ".join(where_parts) if where_parts else ""
 
@@ -292,6 +297,7 @@ def pessoas_paginadas(request):
             'cep': cep,
             'data_nasc_inicio': data_nasc_inicio,
             'data_nasc_fim': data_nasc_fim,
+            'avisos': avisos,
             'ordering': ordering,
             'order': order,
             'ultimo_id': ultimo_id,
@@ -507,6 +513,23 @@ def detalhe_pessoa(request, id_pessoa):
     except Exception as e:
         return render(request, 'pessoas/erro.html', {'erro': str(e)})
 
+def converter_data_nasc(valor):
+    """Converte 'AAAA-MM-DD' em java.sql.Date.
+
+    Devolve (data_java, None) quando a data e valida, (None, mensagem) quando
+    e invalida e (None, None) quando vem vazia. Nunca devolve a data de hoje
+    no lugar de uma data invalida: o ERP passaria a guardar data de nascimento
+    falsa sem ninguem perceber (era o comportamento antigo do try/except).
+    """
+    if not valor:
+        return None, None
+    try:
+        dt = date.fromisoformat(valor)
+    except ValueError:
+        return None, 'Data de nascimento invalida: {} (use AAAA-MM-DD).'.format(valor)
+    return jpype.JClass('java.sql.Date').valueOf(dt.isoformat()), None
+
+
 # ==================== CRIAR ====================
 def criar_pessoa(request):
     if request.method == 'POST':
@@ -552,6 +575,12 @@ def criar_pessoa(request):
         if len(cep) != 8:
             return render(request, 'pessoas/form_pessoa.html', {'erro': 'CEP deve ter 8 dígitos.', 'pessoa': request.POST, 'edicao': False})
 
+        # ----- DATA DE NASCIMENTO -----
+        # Antes da consulta de CEP e do INSERT: data invalida para aqui.
+        data_java, erro_data = converter_data_nasc(data_nasc)
+        if erro_data:
+            return render(request, 'pessoas/form_pessoa.html', {'erro': erro_data, 'pessoa': request.POST, 'edicao': False})
+
         # ----- VALIDAÇÃO DO CEP NA TABELA CEPSGEN -----
         from .validators import validar_cep_existe
         try:
@@ -572,12 +601,6 @@ def criar_pessoa(request):
         # ----- INSERÇÃO -----
         try:
             conn = pool.get_connection()
-            java_sql_date = jpype.JClass('java.sql.Date')
-            try:
-                data_java = java_sql_date.valueOf(data_nasc)
-            except:
-                hoje = date.today()
-                data_java = java_sql_date.valueOf(hoje.isoformat())
 
             sql = """INSERT INTO AROSASSE1.PESSOAS 
                      (CPF, NOMECOMPL, EMAIL, TELEFONE, DATA_NASC, STATUS, CEP, ESTADO, 
@@ -671,6 +694,11 @@ def editar_pessoa(request, id_pessoa):
             if len(cep) != 8:
                 return render(request, 'pessoas/form_pessoa.html', {'erro': 'CEP deve ter 8 dígitos.', 'pessoa': request.POST, 'edicao': True})
 
+            # ----- DATA DE NASCIMENTO -----
+            data_java, erro_data = converter_data_nasc(data_nasc)
+            if erro_data:
+                return render(request, 'pessoas/form_pessoa.html', {'erro': erro_data, 'pessoa': request.POST, 'edicao': True})
+
             # ----- VALIDAÇÃO DO CEP NA TABELA CEPSGEN -----
             from .validators import validar_cep_existe
             try:
@@ -687,53 +715,12 @@ def editar_pessoa(request, id_pessoa):
             cidade = dados_cep['nome_municipio']  # sempre do CEPSGEN (readonly)
             estado = dados_cep['sigla_uf']        # sempre do CEPSGEN (readonly)
 
-            # ----- TRATAMENTO DA DATA -----
-            java_sql_date = jpype.JClass('java.sql.Date')
-
-            def obter_data_original():
-                try:
-                    stmt_orig = conn.createStatement()
-                    rs_orig = stmt_orig.executeQuery(f"SELECT DATA_NASC FROM AROSASSE1.PESSOAS WHERE ID_PESSOA = {id_pessoa}")
-                    if rs_orig.next():
-                        valor = rs_orig.getString(1)
-                        rs_orig.close()
-                        stmt_orig.close()
-                        if valor:
-                            return valor
-                    return None
-                except Exception as e:
-                    print(f"Erro ao buscar data original: {e}")
-                    return None
-
-            if data_nasc:
-                try:
-                    dt = date.fromisoformat(data_nasc)
-                    data_valida = java_sql_date.valueOf(dt.isoformat())
-                except Exception as e:
-                    print(f"Erro ao converter data_nasc: {data_nasc} - {e}")
-                    data_original = obter_data_original()
-                    if data_original:
-                        try:
-                            dt_orig = date.fromisoformat(data_original)
-                            data_valida = java_sql_date.valueOf(dt_orig.isoformat())
-                        except:
-                            hoje = date.today()
-                            data_valida = java_sql_date.valueOf(hoje.isoformat())
-                    else:
-                        hoje = date.today()
-                        data_valida = java_sql_date.valueOf(hoje.isoformat())
-            else:
-                data_original = obter_data_original()
-                if data_original:
-                    try:
-                        dt_orig = date.fromisoformat(data_original)
-                        data_valida = java_sql_date.valueOf(dt_orig.isoformat())
-                    except:
-                        hoje = date.today()
-                        data_valida = java_sql_date.valueOf(hoje.isoformat())
-                else:
-                    hoje = date.today()
-                    data_valida = java_sql_date.valueOf(hoje.isoformat())
+            # ----- DATA DE NASCIMENTO -----
+            # Ja validada acima por converter_data_nasc: data invalida para o
+            # fluxo antes daqui. A consulta da "data original" e o fallback
+            # para a data de hoje sairam porque so existiam para mascarar data
+            # invalida -- e mascaravam gravando hoje por cima da data do ERP.
+            data_valida = data_java
 
             # ----- UPDATE -----
             sql = """UPDATE AROSASSE1.PESSOAS 
