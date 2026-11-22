@@ -1,4 +1,4 @@
-# /home/neto/IBM/as400_interface/pessoas/context_processors.py
+# /home/neto/ProjetosPython/as400_interface/pessoas/context_processors.py
 """
 Variaveis de site comuns a todos os templates (pessoas/base.html).
 

@@ -1,4 +1,4 @@
-# /home/neto/IBM/as400_interface/pessoas/auth_backend.py
+# /home/neto/ProjetosPython/as400_interface/pessoas/auth_backend.py
 """
 Autenticacao com o banco de usuarios do cnpj_interface (fonte unica).
 
