@@ -38,7 +38,7 @@ decisoes que nao se reabrem).
 
 ## Stack e arquitetura
 
-- Django **6.0.7** (`requirements.txt`), Python 3.13, venv **`venv`**
+- Django **6.1.4** (`requirements.txt`), Python 3.15, venv **`venv`**
   (ate 17/11/2026 chamava `env_django`). SQLite (`db.sqlite3`) **so** para o admin.
 - Pacote Django: **`as400_project/`**; app unico **`pessoas/`**.
 - Dados de negocio ficam **no DB2 do IBM i remoto** (pub400), biblioteca
@@ -69,7 +69,7 @@ decisoes que nao se reabrem).
 - **Nunca** chamar `User.check_password` contra o alias: o metodo passa um setter
   e o PBKDF2 regrava o hash "antigo" (`UPDATE auth_user`), o que a role de leitura
   nega (42501) e o login devolve 500. Use a funcao de modulo
-  `django.contrib.auth.hashers.check_password` (o cnpj roda Django 6.1.1 com
+  `django.contrib.auth.hashers.check_password` (o cnpj roda Django 6.1.4 com
   1.500.000 iteracoes e este projeto 6.0.7 com 1.200.000: todo hash do cnpj
   parece antigo).
 - `pessoas/tests.py` dobra o usuario remoto (`_UsuarioRemoto`) e o `save()`
@@ -105,7 +105,7 @@ decisoes que nao se reabrem).
 
 - CSV: sempre `csv.writer` (quoting obrigatorio — enderecos tem virgula),
   `lineterminator='\n'`, utf-8 **no gerador** (`csv_generator()`), porque
-  `StreamingHttpResponse` no Django 6.0 recebe `Iterable[bytes]`. O objeto
+  `StreamingHttpResponse` no Django 6.1 recebe `Iterable[bytes]`. O objeto
   entregue a resposta e `_CsvStream` (classe com `close()`, nao gerador): a
   resposta registra esse `close()` e ele fecha `rs`/`pstmt` via
   `_fechar_recursos` — inclusive em download abortado ou antes do primeiro
