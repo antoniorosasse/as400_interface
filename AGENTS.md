@@ -1,13 +1,13 @@
 # Regras do projeto as400_interface
 
-Este arquivo e lido pelo DSH quando a sessao trabalha neste diretorio (cwd do
+Este arquivo e lido pelo OpenCode e pelo DSH quando a sessao trabalha neste diretorio (cwd do
 projeto ou arquivo tocado). Mantenha-o enxuto e versionado no git.
 
 ## Onde esta o que
 
 | Assunto | Arquivo |
 |---|---|
-| Regras globais (valem nos 4 projetos: menu, as400, cnpj, carga) | `~/.dsh/AGENTS.md` |
+| Regras globais (valem nos 4 projetos: menu, as400, cnpj, carga) | `~/.config/opencode/AGENTS.md` e `~/.dsh/AGENTS.md` |
 | Estado atual, pendencias, decisoes e arquitetura | `/home/neto/ProjetosPython/Projetos/docs/PROJETOS.md` (secao 7.3) |
 | Comandos (dev/prod, curl de paginacao, health) | `/home/neto/ProjetosPython/Projetos/docs/COMANDOS.md` |
 | Historico detalhado (com commits e erros) | `/home/neto/ProjetosPython/Projetos/docs/HISTORICO.md` |
