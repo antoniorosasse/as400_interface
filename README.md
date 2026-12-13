@@ -35,8 +35,8 @@ Este repositório contém **duas partes**:
 
 ### Django (raiz)
 
-- Django 6.0.7
-- Python 3.13
+- Django 6.1.4
+- Python 3.15
 - JPype + jt400.jar (conexão JDBC com AS/400)
 - SQLite (`db.sqlite3`) — sessão, admin, migrations e espelho dos usuários
 - PostgreSQL (psycopg2) — **somente leitura** do `auth_user` do `cnpj_interface`,
@@ -121,7 +121,7 @@ Este repositório contém **duas partes**:
 
 ### Pré-requisitos
 
-- Python 3.13
+- Python 3.15
 - JDK 11+ (a JVM é necessária pro JDBC)
 - Credenciais de um IBM i (por padrão, usa o `pub400.com`)
 - Nenhum servidor de banco local: o `migrate` cria o `db.sqlite3` (sessão/admin)
@@ -237,7 +237,7 @@ do usuário (hash, e-mail, nome, flags), atualizado a cada login.
   (`as400_login`). Quem tentar escrever recebe `42501`.
 - **Não use `User.check_password` contra o alias.** O método passa um *setter* e o
   PBKDF2 regrava o hash quando ele está abaixo do custo do Django atual. Como o
-  `cnpj_interface` roda Django 6.1.1 (1.500.000 iterações) e este projeto 6.0.7
+  `cnpj_interface` roda Django 6.1.4 (1.500.000 iterações) e este projeto 6.1.4
   (1.200.000), **todo** hash do cnpj parece antigo → `UPDATE auth_user` → negado
   pela role → **500** no login. Use a função de módulo (`hashers.check_password`),
   que só faz a conta.
