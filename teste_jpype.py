@@ -5,7 +5,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-jar_path = "/home/neto/ProjetosPython/as400_interface/lib/jt400.jar"
+jar_path = os.path.expanduser("~/ProjetosPython/as400_interface/lib/jt400.jar")
 
 host = os.getenv('AS400_HOST')
 user = os.getenv('AS400_USER')
