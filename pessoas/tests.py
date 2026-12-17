@@ -3,18 +3,36 @@
 # e mockado e as classes JDBC (Connection/PreparedStatement/ResultSet) sao
 # substituidas por dubles em memoria.
 import csv
+import json
+import re
+import threading
 from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth.hashers import PBKDF2PasswordHasher, check_password, make_password
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.db import DatabaseError
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
-from . import auth_backend, views
+from . import auth_backend, chat, views
 from .context_processors import url_portfolio
+from .pool import ConnectionPool
+from .seguranca import (
+    consumir_quota,
+    identidade_requisicao,
+    limpar_quota,
+    mascarar_cpf,
+    mascarar_email,
+    mascarar_pessoa_lista,
+    mascarar_telefone,
+    next_seguro,
+    parse_int_param,
+    quota_excedida,
+)
 from .validators import validar_sql_gerado
 
 
@@ -96,6 +114,9 @@ class _FakeConnection:
 
 
 class ExportarCsvTests(SimpleTestCase):
+    def setUp(self):
+        cache.clear()
+
     def _exportar(self, linhas, **query):
         fake = _FakeConnection(linhas)
         request = RequestFactory().get('/pessoas/exportar-csv/', query)
@@ -166,11 +187,13 @@ class ExportarCsvTests(SimpleTestCase):
         request = RequestFactory().get('/pessoas/exportar-csv/')
         with patch.object(views.pool, 'get_connection',
                           side_effect=RuntimeError('pub400 fora do ar')), \
-                patch('builtins.print'):
+                patch('builtins.print'), \
+                self.assertLogs('pessoas.views', level='ERROR'):
             response = views.exportar_csv(request)
 
         self.assertEqual(response.status_code, 200)
-        self.assertIn(b'pub400 fora do ar', response.content)
+        self.assertNotContains(response, 'pub400 fora do ar')
+        self.assertContains(response, 'Não foi possível exportar o CSV')
 
     def test_download_abortado_fecha_resultset_e_statement(self):
         # Cliente cancela o download no meio: o gerador recebe GeneratorExit.
@@ -228,11 +251,13 @@ class ExportarCsvTests(SimpleTestCase):
         fake.prepareStatement = prepare_statement
         request = RequestFactory().get('/pessoas/exportar-csv/')
         with patch.object(views.pool, 'get_connection', return_value=fake), \
-                patch('builtins.print'):
+                patch('builtins.print'), \
+                self.assertLogs('pessoas.views', level='ERROR'):
             response = views.exportar_csv(request)
 
         self.assertEqual(response.status_code, 200)
-        self.assertIn(b'SQL0901', response.content)
+        self.assertNotContains(response, 'SQL0901')
+        self.assertContains(response, 'Não foi possível exportar o CSV')
         self.assertTrue(principal.fechado)
 
 
@@ -566,5 +591,435 @@ class CriarPessoaDataNascimentoTests(TestCase):
 
     def test_converter_data_nasc_vazia_devolve_none_sem_erro(self):
         self.assertEqual(views.converter_data_nasc(''), (None, None))
+
+
+class _FakeChatStatement:
+    """Duble de java.sql.Statement para executar_sql do chat."""
+
+    def __init__(self, resultset, erro=None):
+        self._resultset = resultset
+        self._erro = erro
+        self.fetch_size = None
+        self.max_rows = None
+        self.query_timeout = None
+        self.sql = None
+        self.fechado = False
+
+    def setFetchSize(self, tamanho):
+        self.fetch_size = tamanho
+
+    def setMaxRows(self, maximo):
+        self.max_rows = maximo
+
+    def setQueryTimeout(self, segundos):
+        self.query_timeout = segundos
+
+    def executeQuery(self, sql):
+        self.sql = sql
+        if self._erro is not None:
+            raise self._erro
+        return self._resultset
+
+    def close(self):
+        self.fechado = True
+
+
+class _FakeChatConnection:
+    """Duble de java.sql.Connection para executar_sql do chat."""
+
+    def __init__(self, linhas, erro=None):
+        self.resultset = _FakeResultSet(linhas)
+        self.statement = _FakeChatStatement(self.resultset, erro)
+
+    def createStatement(self):
+        return self.statement
+
+
+class ExecutarSqlChatTests(SimpleTestCase):
+    """executar_sql aplica limite estrutural, timeout e fecha recursos."""
+
+    @override_settings(CHAT_SQL_MAX_ROWS=500, CHAT_SQL_TIMEOUT=30)
+    def test_listagem_sem_limit_recebe_fetch_first_e_limites_no_statement(self):
+        fake = _FakeChatConnection([(1, 'JOSE ANTONIO')])
+        with patch.object(chat.pool, 'get_connection', return_value=fake):
+            resultado = chat.executar_sql(
+                'SELECT * FROM AROSASSE1.PESSOAS ORDER BY ID_PESSOA'
+            )
+
+        self.assertNotIn('erro', resultado)
+        self.assertEqual(resultado['dados'],
+                         [{'ID_PESSOA': '1', 'NOMECOMPL': 'JOSE ANTONIO'}])
+        stmt = fake.statement
+        self.assertTrue(stmt.sql.endswith('FETCH FIRST 500 ROWS ONLY'))
+        self.assertEqual(stmt.fetch_size, 2000)
+        self.assertEqual(stmt.max_rows, 500)
+        self.assertEqual(stmt.query_timeout, 30)
+        self.assertTrue(fake.resultset.fechado)
+        self.assertTrue(stmt.fechado)
+
+    @override_settings(CHAT_SQL_MAX_ROWS=25, CHAT_SQL_TIMEOUT=7)
+    def test_fetch_first_maior_que_o_teto_e_reduzido_e_valores_sao_configuraveis(self):
+        fake = _FakeChatConnection([(1, 'JOSE')])
+        with patch.object(chat.pool, 'get_connection', return_value=fake):
+            resultado = chat.executar_sql(
+                'SELECT * FROM AROSASSE1.PESSOAS FETCH FIRST 1000 ROWS ONLY'
+            )
+
+        self.assertNotIn('erro', resultado)
+        stmt = fake.statement
+        self.assertIn('FETCH FIRST 25 ROWS ONLY', stmt.sql)
+        self.assertNotIn('1000', stmt.sql)
+        self.assertEqual(stmt.max_rows, 25)
+        self.assertEqual(stmt.query_timeout, 7)
+        self.assertTrue(stmt.fechado)
+
+    @override_settings(CHAT_SQL_MAX_ROWS=500, CHAT_SQL_TIMEOUT=30)
+    def test_count_continua_permitido_com_limite_estrutural(self):
+        fake = _FakeChatConnection([(123, '')])
+        with patch.object(chat.pool, 'get_connection', return_value=fake):
+            resultado = chat.executar_sql(
+                'SELECT COUNT(*) AS TOTAL FROM AROSASSE1.PESSOAS'
+            )
+
+        self.assertNotIn('erro', resultado)
+        self.assertEqual(fake.statement.max_rows, 500)
+        self.assertEqual(fake.statement.query_timeout, 30)
+        self.assertTrue(fake.statement.sql.startswith('SELECT COUNT(*)'))
+
+    def test_erro_no_execute_query_fecha_statement(self):
+        fake = _FakeChatConnection([], erro=RuntimeError('SQL0901 falha'))
+        with patch.object(chat.pool, 'get_connection', return_value=fake):
+            resultado = chat.executar_sql(
+                'SELECT * FROM AROSASSE1.PESSOAS'
+            )
+
+        self.assertIn('erro', resultado)
+        self.assertTrue(fake.statement.fechado)
+
+
+class _FakePoolConnection:
+    def __init__(self):
+        self.fechada = False
+        self.validacoes = 0
+
+    def isValid(self, timeout):
+        self.validacoes += 1
+        return True
+
+    def close(self):
+        self.fechada = True
+
+
+class ConnectionPoolThreadTests(SimpleTestCase):
+    """Cada thread recebe a sua propria conexao; threads nao compartilham."""
+
+    def test_threads_concorrentes_recebem_conexoes_distintas(self):
+        criadas = []
+        trava = threading.Lock()
+
+        def fake_get_connection():
+            conn = _FakePoolConnection()
+            with trava:
+                criadas.append(conn)
+            return conn
+
+        pool = ConnectionPool(max_age=300)
+        results = {}
+        erros = []
+        barrier = threading.Barrier(2, timeout=5)
+
+        def worker(nome):
+            try:
+                primeira = pool.get_connection()
+                barrier.wait()
+                segunda = pool.get_connection()
+                results[nome] = (primeira, segunda)
+                pool.fechar()
+            except Exception as exc:
+                erros.append(exc)
+
+        with patch('pessoas.pool.get_connection', side_effect=fake_get_connection):
+            threads = [
+                threading.Thread(target=worker, args=(nome,))
+                for nome in ('a', 'b')
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+
+            self.assertEqual(erros, [])
+            self.assertEqual(len(criadas), 2)
+            self.assertEqual(len(results), 2)
+            conn_a1, conn_a2 = results['a']
+            conn_b1, conn_b2 = results['b']
+            self.assertIs(conn_a1, conn_a2)
+            self.assertIs(conn_b1, conn_b2)
+            self.assertIsNot(conn_a1, conn_b1)
+            self.assertTrue(conn_a1.fechada)
+            self.assertTrue(conn_b1.fechada)
+
+            # A thread principal tambem tem a sua conexao e fechar() so atinge
+            # a conexao daquela thread.
+            conn_main = pool.get_connection()
+            self.assertIs(conn_main, pool.get_connection())
+            self.assertIsNot(conn_main, conn_a1)
+            pool.fechar()
+            self.assertTrue(conn_main.fechada)
+            self.assertIsNot(conn_main, pool.get_connection())
+
+
+class ChatTemplateXssTests(SimpleTestCase):
+    """chat.html so insere texto dinamico escapado (sem XSS armazenado)."""
+
+    def setUp(self):
+        caminho = Path(settings.BASE_DIR) / 'pessoas' / 'templates' / 'pessoas' / 'chat.html'
+        html = caminho.read_text(encoding='utf-8')
+        self.script = '\n'.join(
+            re.findall(r'<script>(.*?)</script>', html, flags=re.DOTALL)
+        )
+
+    def test_template_tem_escape_e_nao_insere_texto_cru_em_innerhtml(self):
+        self.assertIn('function escaparHtml', self.script)
+        self.assertIn("'&': '&amp;'", self.script)
+        self.assertIn("'<': '&lt;'", self.script)
+        self.assertIn("'>': '&gt;'", self.script)
+        self.assertIn('&quot;', self.script)
+        self.assertIn('&#39;', self.script)
+        self.assertIn('formatarComQuebras', self.script)
+        self.assertIn('escaparHtml(texto)', self.script)
+        self.assertNotRegex(self.script, r'innerHTML\s*=\s*[^;]*\+\s*texto\b')
+
+
+class SegurancaHelpersTests(SimpleTestCase):
+    """Mascara de PII, parse de parametros e redirect seguro."""
+
+    def test_mascarar_cpf_esconde_os_digitos_identificadores(self):
+        self.assertEqual(mascarar_cpf('12345678901'), '***.***.789-**')
+        self.assertEqual(mascarar_cpf('123.456.789-01'), '***.***.789-**')
+        self.assertNotIn('123456', mascarar_cpf('12345678901'))
+        self.assertEqual(mascarar_cpf(''), '-')
+        self.assertEqual(mascarar_cpf(None), '-')
+        self.assertNotIn('123', mascarar_cpf('123'))
+
+    def test_mascarar_email_esconde_parte_local_e_invalido(self):
+        self.assertEqual(mascarar_email('joao@exemplo.com'), 'j***@exemplo.com')
+        self.assertNotIn('joao@', mascarar_email('joao@exemplo.com'))
+        self.assertEqual(mascarar_email(''), '-')
+        self.assertEqual(mascarar_email(None), '-')
+        self.assertEqual(mascarar_email('semarroba'), '***')
+
+    def test_mascarar_telefone_nao_expoe_numero_completo(self):
+        mascarado = mascarar_telefone('47999998888')
+        self.assertEqual(mascarado, '(**) *****-**88')
+        self.assertNotIn('99999', mascarado)
+        self.assertEqual(mascarar_telefone(''), '-')
+        self.assertEqual(mascarar_telefone('1'), '***')
+
+    def test_mascarar_pessoa_lista_nao_altera_original(self):
+        original = {
+            'id_pessoa': '1',
+            'cpf': '12345678901',
+            'nomecompl': 'JOAO',
+            'email': 'joao@exemplo.com',
+            'telefone': '47999998888',
+        }
+        mascarada = mascarar_pessoa_lista(original)
+        self.assertEqual(original['cpf'], '12345678901')
+        self.assertEqual(mascarada['cpf'], '***.***.789-**')
+        self.assertEqual(mascarada['email'], 'j***@exemplo.com')
+        self.assertEqual(mascarada['telefone'], '(**) *****-**88')
+        self.assertEqual(mascarada['id_pessoa'], '1')
+        self.assertEqual(mascarada['nomecompl'], 'JOAO')
+
+    def test_parse_int_param_usa_fallback_e_limites(self):
+        self.assertEqual(parse_int_param(None, 10), 10)
+        self.assertEqual(parse_int_param('', 10), 10)
+        self.assertEqual(parse_int_param('abc', 10), 10)
+        self.assertEqual(parse_int_param('0', 1, minimo=1), 1)
+        self.assertEqual(parse_int_param('-3', 0, minimo=0), 0)
+        self.assertEqual(parse_int_param('500', 10, minimo=1, maximo=100), 100)
+        self.assertEqual(parse_int_param('25', 10, minimo=1, maximo=100), 25)
+
+    def test_next_seguro_aceita_mesmo_host_e_bloqueia_externo(self):
+        request = RequestFactory().get('/', HTTP_HOST='localhost:8001')
+        self.assertEqual(
+            next_seguro(request, '/pessoas/paginadas/?page=2'),
+            '/pessoas/paginadas/?page=2',
+        )
+        self.assertEqual(
+            next_seguro(request, 'http://localhost:8001/pessoas/'),
+            'http://localhost:8001/pessoas/',
+        )
+        self.assertEqual(next_seguro(request, 'https://evil.test/'), '')
+        self.assertEqual(next_seguro(request, '//evil.test/'), '')
+        self.assertEqual(next_seguro(request, ''), '')
+        self.assertEqual(next_seguro(request, None, '/home/'), '/home/')
+
+
+class QuotaTests(SimpleTestCase):
+    """Quota simples no cache: respeita limite, reseta e aceita limite 0."""
+
+    def setUp(self):
+        cache.clear()
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_consumir_quota_bloqueia_depois_do_limite(self):
+        chave = 'teste:quota'
+        self.assertTrue(consumir_quota(chave, 2, 60))
+        self.assertFalse(quota_excedida(chave, 2))
+        self.assertTrue(consumir_quota(chave, 2, 60))
+        self.assertTrue(quota_excedida(chave, 2))
+        self.assertFalse(consumir_quota(chave, 2, 60))
+        limpar_quota(chave)
+        self.assertFalse(quota_excedida(chave, 2))
+        self.assertTrue(consumir_quota(chave, 2, 60))
+
+    def test_limite_zero_desliga_a_quota(self):
+        self.assertTrue(consumir_quota('teste:zero', 0, 60))
+        self.assertFalse(quota_excedida('teste:zero', 0))
+
+    def test_identidade_usa_usuario_quando_autenticado(self):
+        class _UsuarioFake:
+            pk = 7
+            is_authenticated = True
+
+        request = RequestFactory().get('/', REMOTE_ADDR='10.0.0.1')
+        request.user = _UsuarioFake()
+        self.assertEqual(identidade_requisicao(request), 'user:7')
+
+        anon = RequestFactory().get('/', REMOTE_ADDR='10.0.0.1')
+        anon.user = None
+        self.assertEqual(identidade_requisicao(anon), 'ip:10.0.0.1')
+
+
+class LoginLimiteTests(TestCase):
+    """Login bloqueia com 429 depois de N tentativas falhas seguidas."""
+
+    def setUp(self):
+        cache.clear()
+        self.usuario = User.objects.create_user(
+            'teste_lockout', password='senha-certa-123')
+
+    def tearDown(self):
+        cache.clear()
+
+    @override_settings(
+        LOGIN_RATE_LIMIT=2, LOGIN_IP_RATE_LIMIT=100, LOGIN_RATE_WINDOW=60)
+    def test_bloqueia_apos_tentativas_falhas(self):
+        for _ in range(2):
+            resposta = self.client.post(reverse('login'), {
+                'username': 'teste_lockout',
+                'password': 'senha-errada',
+            })
+            self.assertEqual(resposta.status_code, 200)
+
+        resposta = self.client.post(reverse('login'), {
+            'username': 'teste_lockout',
+            'password': 'senha-certa-123',
+        })
+        self.assertEqual(resposta.status_code, 429)
+        self.assertContains(resposta, 'Muitas tentativas de login', status_code=429)
+
+
+class ChatLimitesTests(TestCase):
+    """Limite de tamanho e quota no chat e no testar_deepseek."""
+
+    def setUp(self):
+        cache.clear()
+        self.usuario = User.objects.create_user(
+            'teste_chat_limite', password='senha-teste-123')
+        self.client.force_login(self.usuario)
+
+    def tearDown(self):
+        cache.clear()
+
+    @override_settings(CHAT_PERGUNTA_MAX_CHARS=10)
+    def test_pergunta_muito_longa_e_recusada_com_400(self):
+        resposta = self.client.post(reverse('chat_pessoas'), {
+            'pergunta': 'a' * 11,
+        })
+        self.assertEqual(resposta.status_code, 400)
+        self.assertFalse(resposta.json()['success'])
+
+    @override_settings(
+        CHAT_PERGUNTA_MAX_CHARS=500, CHAT_RATE_LIMIT=2, CHAT_RATE_WINDOW=60)
+    def test_chat_respeita_quota_por_usuario(self):
+        with patch('pessoas.chat.processar_pergunta',
+                   return_value={'success': True, 'resposta': 'ok'}):
+            for _ in range(2):
+                resposta = self.client.post(reverse('chat_pessoas'), {
+                    'pergunta': 'Quantas pessoas?',
+                })
+                self.assertEqual(resposta.status_code, 200)
+            bloqueada = self.client.post(reverse('chat_pessoas'), {
+                'pergunta': 'Quantas pessoas?',
+            })
+        self.assertEqual(bloqueada.status_code, 429)
+        self.assertFalse(bloqueada.json()['success'])
+
+    @override_settings(
+        DEEPSEEK_API_KEY='', TESTAR_DEEPSEEK_RATE_LIMIT=1,
+        TESTAR_DEEPSEEK_RATE_WINDOW=60)
+    def test_testar_deepseek_respeita_quota(self):
+        primeira = self.client.get(reverse('testar_deepseek'))
+        self.assertEqual(primeira.status_code, 200)
+        segunda = self.client.get(reverse('testar_deepseek'))
+        self.assertEqual(segunda.status_code, 429)
+        self.assertFalse(segunda.json()['success'])
+
+
+class ErroGenericoTests(SimpleTestCase):
+    """Erros internos vao para o log, nao para o usuario."""
+
+    def test_health_deep_nao_expoe_excecao_interna(self):
+        request = RequestFactory().get('/health/deep/')
+        with patch.object(views.pool, 'get_connection',
+                          side_effect=RuntimeError('detalhe interno secreto')), \
+                self.assertLogs('pessoas.views', level='WARNING'):
+            response = views.health_deep(request)
+        self.assertEqual(response.status_code, 200)
+        payload = json.loads(response.content)
+        self.assertEqual(payload['status'], 'error')
+        self.assertNotIn('detalhe interno secreto', payload['erro'])
+        self.assertIn('AS/400', payload['erro'])
+
+    def test_api_pessoas_mascara_cpf_e_email(self):
+        class _FakeRs:
+            def close(self):
+                pass
+
+        class _FakeStmt:
+            def setFetchSize(self, tamanho):
+                pass
+
+            def executeQuery(self, sql):
+                return _FakeRs()
+
+            def close(self):
+                pass
+
+        class _FakeConn:
+            def createStatement(self):
+                return _FakeStmt()
+
+        linhas = [{
+            'id_pessoa': '1',
+            'cpf': '12345678901',
+            'nomecompl': 'JOAO',
+            'email': 'joao@exemplo.com',
+        }]
+        request = RequestFactory().get('/api/pessoas/')
+        with patch.object(views.pool, 'get_connection', return_value=_FakeConn()), \
+                patch.object(views, 'result_set_generator', return_value=linhas):
+            response = views.api_pessoas(request)
+        self.assertEqual(response.status_code, 200)
+        payload = json.loads(response.content)
+        self.assertEqual(payload[0]['cpf'], '***.***.789-**')
+        self.assertEqual(payload[0]['email'], 'j***@exemplo.com')
+        self.assertNotIn('12345678901', response.content.decode())
+        self.assertNotIn('joao@exemplo.com', response.content.decode())
 
 

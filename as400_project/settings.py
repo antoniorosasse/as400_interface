@@ -165,6 +165,26 @@ MEDIA_URL  = '/media/'
 USE_X_FORWARDED_HOST = True
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
+# ==================== COOKIES E HSTS ====================
+# Em producao (DEBUG=False) os cookies de sessao/CSRF so' vao por HTTPS e a
+# HSTS fica ligada. Em dev (DEBUG=True) fica desligado para o runserver HTTP.
+# SECURE_SSL_REDIRECT continua no nginx (igual ao cnpj_interface): /health/ e'
+# proxy sem X-Forwarded-Proto e um redirect no Django criaria loop.
+def _flag_env(nome, padrao):
+    return os.getenv(nome, '1' if padrao else '0').strip().lower() in (
+        '1', 'true', 'yes', 'on')
+
+
+SECURE_COOKIES = _flag_env('SECURE_COOKIES', not DEBUG)
+SESSION_COOKIE_SECURE = SECURE_COOKIES
+CSRF_COOKIE_SECURE = SECURE_COOKIES
+SESSION_COOKIE_HTTPONLY = True
+SECURE_HSTS_SECONDS = int(os.getenv(
+    'SECURE_HSTS_SECONDS', '86400' if not DEBUG else '0') or 0)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = _flag_env(
+    'SECURE_HSTS_INCLUDE_SUBDOMAINS', not DEBUG)
+SECURE_HSTS_PRELOAD = _flag_env('SECURE_HSTS_PRELOAD', False)
+
 
 # ==================== ARQUIVOS ESTÁTICOS ====================
 #STATIC_URL = '/static/'
@@ -231,7 +251,32 @@ AS400_USER = os.getenv('AS400_USER')
 AS400_PASSWORD = os.getenv('AS400_PASSWORD')
 AS400_LIBRARY = os.getenv('AS400_LIBRARY')
 
-# ==================== UPLOAD ====================
-DATA_UPLOAD_MAX_MEMORY_SIZE = 1024 * 1024 * 100  # 100 MB
+# ==================== UPLOAD / CORPO DA REQUISICAO ====================
+# Os formularios do app sao so campos de texto (sem upload de arquivo); 5 MB
+# e' folgado para eles e evita que um POST gigante consuma memoria do worker.
+DATA_UPLOAD_MAX_MEMORY_SIZE = 1024 * 1024 * 5  # 5 MB
 # ==================== DEEPSEEK ====================
 DEEPSEEK_API_KEY = os.getenv('DEEPSEEK_API_KEY', '')
+
+# ==================== CHAT SQL (limites de seguranca) ====================
+# Teto de linhas devolvidas pelo chat (setMaxRows + FETCH FIRST) e tempo
+# maximo de execucao de cada consulta no DB2 (setQueryTimeout, em segundos).
+CHAT_SQL_MAX_ROWS = int(os.getenv('CHAT_SQL_MAX_ROWS', '500'))
+CHAT_SQL_TIMEOUT = int(os.getenv('CHAT_SQL_TIMEOUT', '30'))
+
+# ==================== ABUSO / PII / QUOTAS ====================
+# Tamanho maximo da pergunta do chat (como no cnpj_interface).
+CHAT_PERGUNTA_MAX_CHARS = int(os.getenv('CHAT_PERGUNTA_MAX_CHARS', '500'))
+# Quota simples por usuario/IP (cache LocMem; nao usa banco nem dependencia).
+CHAT_RATE_LIMIT = int(os.getenv('CHAT_RATE_LIMIT', '20'))
+CHAT_RATE_WINDOW = int(os.getenv('CHAT_RATE_WINDOW', '600'))  # 10 min
+TESTAR_DEEPSEEK_RATE_LIMIT = int(os.getenv('TESTAR_DEEPSEEK_RATE_LIMIT', '5'))
+TESTAR_DEEPSEEK_RATE_WINDOW = int(os.getenv('TESTAR_DEEPSEEK_RATE_WINDOW', '3600'))
+# Login: tentativas falhas por IP+usuario e teto agregado por IP.
+LOGIN_RATE_LIMIT = int(os.getenv('LOGIN_RATE_LIMIT', '10'))
+LOGIN_IP_RATE_LIMIT = int(os.getenv('LOGIN_IP_RATE_LIMIT', '50'))
+LOGIN_RATE_WINDOW = int(os.getenv('LOGIN_RATE_WINDOW', '900'))  # 15 min
+# Export CSV: teto de linhas por arquivo e quota por usuario/IP.
+EXPORT_MAX_ROWS = int(os.getenv('EXPORT_MAX_ROWS', '50000'))
+EXPORT_RATE_LIMIT = int(os.getenv('EXPORT_RATE_LIMIT', '20'))
+EXPORT_RATE_WINDOW = int(os.getenv('EXPORT_RATE_WINDOW', '3600'))  # 1 hora

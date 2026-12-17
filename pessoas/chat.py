@@ -94,7 +94,7 @@ def processar_pergunta(pergunta_usuario, session_id=None):
         logger.error(f"❌ Erro no chat: {e}", exc_info=True)
         return {
             "success": False,
-            "erro": f"Erro: {str(e)}"
+            "erro": "Não foi possível processar sua pergunta. Tente novamente."
         }
 
 
@@ -368,10 +368,48 @@ def gerar_sql(pergunta):
         return None
 
 
+_RE_FETCH = re.compile(r'\bFETCH\s+(?:FIRST|NEXT)\b', re.IGNORECASE)
+_RE_FETCH_NUM = re.compile(
+    r'(\bFETCH\s+(?:FIRST|NEXT)\s+)(\d+)(\s+ROWS?\s+ONLY\b)', re.IGNORECASE)
+_RE_OFFSET = re.compile(r'\bOFFSET\s+\d+\s+ROWS?\b', re.IGNORECASE)
+
+
+def _fechar_recursos(*recursos):
+    """Fecha ResultSet/Statement do JDBC ignorando None e erros de close."""
+    for recurso in recursos:
+        if recurso is None:
+            continue
+        try:
+            recurso.close()
+        except Exception:
+            pass
+
+
+def _aplicar_limite_sql(sql, max_rows):
+    """Garante limite de linhas sem depender de heuristica de texto solta.
+
+    - Sem FETCH/OFFSET: acrescenta `FETCH FIRST <max_rows> ROWS ONLY`.
+    - Com FETCH numerico maior que o teto: reduz para o teto.
+    - O teto tambem e aplicado via stmt.setMaxRows(max_rows), que vale para
+      qualquer SELECT (inclusive COUNT/agregacoes, sem alterar o resultado).
+    """
+    if _RE_FETCH.search(sql):
+        return _RE_FETCH_NUM.sub(
+            lambda m: m.group(1) + str(min(int(m.group(2)), max_rows)) + m.group(3),
+            sql,
+        )
+    if _RE_OFFSET.search(sql):
+        # Ja tem paginacao propria; setMaxRows continua sendo o teto rigido.
+        return sql
+    return sql.rstrip(';') + f" FETCH FIRST {max_rows} ROWS ONLY"
+
+
 def executar_sql(sql):
     """
     Executa uma consulta SQL no AS/400 e retorna os dados.
     """
+    rs = None
+    stmt = None
     try:
         # Segunda barreira: mesmo que outro caminho chegue aqui sem passar por
         # gerar_sql/gerar_sql_com_contexto, o SQL e validado de novo.
@@ -380,24 +418,29 @@ def executar_sql(sql):
             logger.warning(f"SQL recusado na execucao ({motivo})")
             return {"erro": "Consulta nao permitida: {}".format(motivo)}
 
+        max_rows = max(1, int(getattr(settings, 'CHAT_SQL_MAX_ROWS', 500)))
+        query_timeout = max(1, int(getattr(settings, 'CHAT_SQL_TIMEOUT', 30)))
+        sql = _aplicar_limite_sql(sql, max_rows)
+
+        # Nota de seguranca: o chat ainda usa a mesma conexao/credenciais do
+        # pool (usuario de escrita do ERP). Separar um usuario DB2 somente
+        # leitura exige criar credenciais e um pool proprios na configuracao
+        # do ambiente -- fica para configuracao futura.
         conn = pool.get_connection()
         stmt = conn.createStatement()
         stmt.setFetchSize(2000)  # Aumentar fetch size para 2000
-        
-        # Limitar número de resultados para segurança
-        # ALTERADO: Agora usa 500 registros
-        if 'FETCH FIRST' not in sql.upper() and 'COUNT' not in sql.upper():
-            sql = sql.rstrip(';') + " FETCH FIRST 500 ROWS ONLY"
-        
+        stmt.setMaxRows(max_rows)  # Teto estrutural de linhas no ResultSet
+        stmt.setQueryTimeout(query_timeout)  # Aborta consulta lenta no DB2
+
         logger.info(f"📊 Executando SQL: {sql[:200]}...")
-        
+
         rs = stmt.executeQuery(sql)
-        
+
         # Obter metadados
         meta = rs.getMetaData()
         num_colunas = meta.getColumnCount()
         colunas = [str(meta.getColumnLabel(i + 1)) for i in range(num_colunas)]
-        
+
         # Extrair dados
         dados = []
         while rs.next():
@@ -406,17 +449,16 @@ def executar_sql(sql):
                 valor = rs.getString(i)
                 linha[nome_col] = str(valor) if valor is not None else ''
             dados.append(linha)
-        
-        rs.close()
-        stmt.close()
-        
+
         logger.info(f"✅ {len(dados)} registros encontrados")
-        
+
         return {"dados": dados}
-        
+
     except Exception as e:
-        logger.error(f"Erro ao executar SQL: {e}")
-        return {"erro": str(e)}
+        logger.error(f"Erro ao executar SQL: {e}", exc_info=True)
+        return {"erro": "Erro ao executar a consulta no banco de dados."}
+    finally:
+        _fechar_recursos(rs, stmt)
 
 
 def gerar_resposta(pergunta, dados, sql):

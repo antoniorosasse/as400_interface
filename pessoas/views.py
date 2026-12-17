@@ -8,17 +8,34 @@ from datetime import date, datetime
 import jpype
 from django.http import JsonResponse
 
+from django.conf import settings
 from django.shortcuts import render, redirect
 from django.http import JsonResponse, StreamingHttpResponse
 from django.views.decorators.cache import cache_page, never_cache
 from django.views.decorators.vary import vary_on_headers
 from django.core.cache import cache
+from django.contrib.auth.views import LoginView
 from .pool import pool
 from .validators import limpar_telefone, limpar_cep, limpar_estado, validar_cpf, validar_email
 from django.core.exceptions import ValidationError
 from .validators import validar_cep_existe
 from django.http import JsonResponse
 from .ceps import buscar_cep
+from .seguranca import (
+    consumir_quota,
+    descricao_usuario,
+    incrementar_quota,
+    identidade_requisicao,
+    limite_config,
+    limpar_quota,
+    mascarar_cpf,
+    mascarar_email,
+    mascarar_pessoa_lista,
+    next_seguro,
+    obter_ip,
+    parse_int_param,
+    quota_excedida,
+)
 import json
 import time
 import logging
@@ -107,7 +124,7 @@ def listar_pessoas(request):
 
         sql = "SELECT * FROM AROSASSE1.PESSOAS ORDER BY ID_PESSOA FETCH FIRST 1000 ROWS ONLY"
         rs = stmt.executeQuery(sql)
-        pessoas = list(result_set_generator(rs))
+        pessoas = [mascarar_pessoa_lista(p) for p in result_set_generator(rs)]
         rs.close()
 
         context = {
@@ -117,8 +134,11 @@ def listar_pessoas(request):
             'mostrados': len(pessoas),
         }
         return render(request, 'pessoas/lista.html', context)
-    except Exception as e:
-        return render(request, 'pessoas/erro.html', {'erro': str(e)})
+    except Exception:
+        logger.exception('Erro ao listar pessoas')
+        return render(request, 'pessoas/erro.html', {
+            'erro': 'Não foi possível listar as pessoas. Tente novamente.'
+        })
 
 # ==================== PAGINAÇÃO COM FILTROS ====================
 @cache_page(60 * 5)
@@ -126,9 +146,9 @@ def listar_pessoas(request):
 @never_cache
 def pessoas_paginadas(request):
     try:
-        # Parâmetros
-        page = int(request.GET.get('page', 1))
-        size = int(request.GET.get('size', 10))
+        # Parâmetros (page/size/ultimo_id invalidos caem no padrao sem 500)
+        page = parse_int_param(request.GET.get('page'), 1, minimo=1)
+        size = parse_int_param(request.GET.get('size'), 10, minimo=1, maximo=100)
         nome = request.GET.get('nome', '').strip()
         cpf = request.GET.get('cpf', '').strip()
         status = request.GET.get('status', '').strip()
@@ -140,16 +160,9 @@ def pessoas_paginadas(request):
         order = request.GET.get('order', 'asc').strip()
 
         # Keyset
-        ultimo_id = request.GET.get('ultimo_id')
-        if ultimo_id:
-            ultimo_id = int(ultimo_id)
-        else:
-            ultimo_id = 0
+        ultimo_id = parse_int_param(request.GET.get('ultimo_id'), 0, minimo=0)
 
         # Validações
-        if page < 1: page = 1
-        if size < 1: size = 10
-        if size > 100: size = 100
         if order not in ['asc', 'desc']: order = 'asc'
         colunas_validas = ['id_pessoa', 'cpf', 'nomecompl', 'email', 'telefone', 'data_nasc', 'status', 'cep', 'estado']
         if ordering.lower() not in colunas_validas:
@@ -276,7 +289,7 @@ def pessoas_paginadas(request):
                 pstmt.setObject(i, p)
             rs = pstmt.executeQuery()
 
-        pessoas = list(result_set_generator(rs))
+        pessoas = [mascarar_pessoa_lista(p) for p in result_set_generator(rs)]
         rs.close()
         pstmt.close()
         stmt.close()
@@ -306,8 +319,11 @@ def pessoas_paginadas(request):
         }
         return render(request, 'pessoas/lista_paginada.html', context)
 
-    except Exception as e:
-        return render(request, 'pessoas/erro.html', {'erro': str(e)})
+    except Exception:
+        logger.exception('Erro ao listar pessoas paginadas')
+        return render(request, 'pessoas/erro.html', {
+            'erro': 'Não foi possível listar as pessoas. Tente novamente.'
+        })
 
 # ==================== EXPORTAÇÃO CSV ====================
 def _fechar_recursos(*recursos):
@@ -328,6 +344,22 @@ def _fechar_recursos(*recursos):
 
 def exportar_csv(request):
     nome = request.GET.get('nome', '').strip()
+    usuario = descricao_usuario(request)
+    ip = obter_ip(request)
+    limite_quota = limite_config('EXPORT_RATE_LIMIT', 20)
+    janela_quota = limite_config('EXPORT_RATE_WINDOW', 3600)
+    if not consumir_quota(
+            f'export:{identidade_requisicao(request)}',
+            limite_quota, janela_quota):
+        logger.warning(
+            'Exportacao CSV bloqueada por quota: usuario=%s ip=%s',
+            usuario, ip,
+        )
+        return render(request, 'pessoas/erro.html', {
+            'erro': 'Limite de exportações atingido. Tente novamente mais tarde.'
+        }, status=429)
+
+    max_rows = max(1, limite_config('EXPORT_MAX_ROWS', 50000))
     try:
         conn = pool.get_connection()
 
@@ -343,10 +375,21 @@ def exportar_csv(request):
             total = rs_count.getInt(1)
         finally:
             _fechar_recursos(rs_count, pstmt_count)
-        print(f"📊 Exportando CSV com {total} registros...")
+        logger.info(
+            'Exportacao CSV iniciada: usuario=%s ip=%s filtro_nome=%s total=%s limite_linhas=%s',
+            usuario, ip, bool(nome), total, max_rows,
+        )
+        if total > max_rows:
+            logger.warning(
+                'Exportacao CSV truncada: usuario=%s ip=%s total=%s limite_linhas=%s',
+                usuario, ip, total, max_rows,
+            )
 
-        # Query principal
-        sql = "SELECT * FROM AROSASSE1.PESSOAS" + (" WHERE UPPER(NOMECOMPL) LIKE ? ORDER BY ID_PESSOA" if nome else " ORDER BY ID_PESSOA")
+        # Query principal (teto de linhas para nao varrer a base inteira)
+        sql = "SELECT * FROM AROSASSE1.PESSOAS" + (
+            " WHERE UPPER(NOMECOMPL) LIKE ? ORDER BY ID_PESSOA"
+            if nome else " ORDER BY ID_PESSOA"
+        ) + f" FETCH FIRST {max_rows} ROWS ONLY"
         pstmt = conn.prepareStatement(sql)
         rs = None
         try:
@@ -376,8 +419,14 @@ def exportar_csv(request):
                     yield linha
                     count += 1
                     if count % 50000 == 0:
-                        print(f"   Exportadas {count} linhas...")
-                print(f"✅ Total exportado: {count} linhas.")
+                        logger.info(
+                            'Exportacao CSV em andamento: usuario=%s ip=%s linhas=%s',
+                            usuario, ip, count,
+                        )
+                logger.info(
+                    'Exportacao CSV concluida: usuario=%s ip=%s linhas=%s',
+                    usuario, ip, count,
+                )
             finally:
                 # Fecha tambem quando o download e abortado (GeneratorExit) ou
                 # quando uma linha falha no meio do stream.
@@ -427,24 +476,39 @@ def exportar_csv(request):
         response['Content-Disposition'] = f'attachment; filename="{filename}"'
         return response
 
-    except Exception as e:
-        print("❌ Erro na exportação:", str(e))
-        return render(request, 'pessoas/erro.html', {'erro': str(e)})
+    except Exception:
+        logger.exception('Erro na exportacao CSV: usuario=%s ip=%s', usuario, ip)
+        return render(request, 'pessoas/erro.html', {
+            'erro': 'Não foi possível exportar o CSV. Tente novamente.'
+        })
 
 # ==================== API JSON ====================
 @cache_page(60 * 10)
 @never_cache
 def api_pessoas(request):
+    rs = None
+    stmt = None
     try:
         conn = pool.get_connection()
         stmt = conn.createStatement()
         stmt.setFetchSize(2000)
         rs = stmt.executeQuery("SELECT ID_PESSOA, CPF, NOMECOMPL, EMAIL FROM AROSASSE1.PESSOAS FETCH FIRST 100 ROWS ONLY")
-        data = list(result_set_generator(rs))
-        rs.close()
+        data = [
+            {
+                **linha,
+                'cpf': mascarar_cpf(linha.get('cpf')),
+                'email': mascarar_email(linha.get('email')),
+            }
+            for linha in result_set_generator(rs)
+        ]
         return JsonResponse(data, safe=False)
-    except Exception as e:
-        return JsonResponse({'error': str(e)}, status=500)
+    except Exception:
+        logger.exception('Erro na API de pessoas')
+        return JsonResponse(
+            {'error': 'Erro interno ao consultar pessoas.'}, status=500
+        )
+    finally:
+        _fechar_recursos(rs, stmt)
 
 # ==================== DETALHE ====================
 @never_cache
@@ -510,8 +574,11 @@ def detalhe_pessoa(request, id_pessoa):
             pstmt.close()
             return render(request, 'pessoas/erro.html', {'erro': 'Pessoa não encontrada.'})
 
-    except Exception as e:
-        return render(request, 'pessoas/erro.html', {'erro': str(e)})
+    except Exception:
+        logger.exception('Erro ao carregar detalhe da pessoa %s', id_pessoa)
+        return render(request, 'pessoas/erro.html', {
+            'erro': 'Não foi possível carregar os dados da pessoa. Tente novamente.'
+        })
 
 def converter_data_nasc(valor):
     """Converte 'AAAA-MM-DD' em java.sql.Date.
@@ -602,8 +669,8 @@ def criar_pessoa(request):
         try:
             conn = pool.get_connection()
 
-            sql = """INSERT INTO AROSASSE1.PESSOAS 
-                     (CPF, NOMECOMPL, EMAIL, TELEFONE, DATA_NASC, STATUS, CEP, ESTADO, 
+            sql = """INSERT INTO AROSASSE1.PESSOAS
+                     (CPF, NOMECOMPL, EMAIL, TELEFONE, DATA_NASC, STATUS, CEP, ESTADO,
                       CIDADE, BAIRRO, ENDERECO, NUMERO, COMPLEMENTO)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
             pstmt = conn.prepareStatement(sql)
@@ -631,17 +698,21 @@ def criar_pessoa(request):
 
             pstmt.close()
             cache.clear()
-            next_url = request.POST.get('next', '')
+            next_url = next_seguro(request, request.POST.get('next', ''))
             if next_url:
                 return redirect(next_url)
             return redirect('home')
 
-        except Exception as e:
-            print(f"ERRO NA INCLUSÃO: {e}")
-            return render(request, 'pessoas/form_pessoa.html', {'erro': str(e), 'pessoa': request.POST, 'edicao': False})
+        except Exception:
+            logger.exception('Erro ao incluir pessoa')
+            return render(request, 'pessoas/form_pessoa.html', {
+                'erro': 'Não foi possível salvar a pessoa. Tente novamente.',
+                'pessoa': request.POST,
+                'edicao': False,
+            })
 
     # GET
-    next_url = request.GET.get('next', '')
+    next_url = next_seguro(request, request.GET.get('next', ''))
     return render(request, 'pessoas/form_pessoa.html', {'pessoa': None, 'edicao': False, 'next_url': next_url})
 
 # ==================== EDITAR ====================
@@ -723,8 +794,8 @@ def editar_pessoa(request, id_pessoa):
             data_valida = data_java
 
             # ----- UPDATE -----
-            sql = """UPDATE AROSASSE1.PESSOAS 
-                     SET CPF=?, NOMECOMPL=?, EMAIL=?, TELEFONE=?, DATA_NASC=?, STATUS=?, 
+            sql = """UPDATE AROSASSE1.PESSOAS
+                     SET CPF=?, NOMECOMPL=?, EMAIL=?, TELEFONE=?, DATA_NASC=?, STATUS=?,
                          CEP=?, ESTADO=?, CIDADE=?, BAIRRO=?, ENDERECO=?, NUMERO=?, COMPLEMENTO=?
                      WHERE ID_PESSOA=?"""
             pstmt = conn.prepareStatement(sql)
@@ -754,7 +825,7 @@ def editar_pessoa(request, id_pessoa):
             if rows == 0:
                 return render(request, 'pessoas/erro.html', {'erro': 'Pessoa não encontrada.'})
             cache.clear()
-            next_url = request.POST.get('next', '')
+            next_url = next_seguro(request, request.POST.get('next', ''))
             if next_url:
                 return redirect(next_url)
             return redirect('detalhe_pessoa', id_pessoa=id_pessoa)
@@ -788,7 +859,7 @@ def editar_pessoa(request, id_pessoa):
                     pessoa[nome_lower] = None
             rs.close()
             pstmt.close()
-            next_url = request.GET.get('next', '')
+            next_url = next_seguro(request, request.GET.get('next', ''))
             return render(request, 'pessoas/form_pessoa.html', {
                 'pessoa': pessoa,
                 'edicao': True,
@@ -798,9 +869,12 @@ def editar_pessoa(request, id_pessoa):
             rs.close()
             pstmt.close()
             return render(request, 'pessoas/erro.html', {'erro': 'Pessoa não encontrada.'})
-    except Exception as e:
-        return render(request, 'pessoas/erro.html', {'erro': str(e)})
-    
+    except Exception:
+        logger.exception('Erro ao carregar/editar pessoa %s', id_pessoa)
+        return render(request, 'pessoas/erro.html', {
+            'erro': 'Não foi possível carregar os dados da pessoa. Tente novamente.'
+        })
+
 # ==================== EXCLUIR ====================
 def excluir_pessoa(request, id_pessoa):
     try:
@@ -813,7 +887,7 @@ def excluir_pessoa(request, id_pessoa):
             if rows == 0:
                 return render(request, 'pessoas/erro.html', {'erro': 'Pessoa não encontrada.'})
             cache.clear()
-            next_url = request.POST.get('next', '')
+            next_url = next_seguro(request, request.POST.get('next', ''))
             if next_url:
                return redirect(next_url)
             return redirect('home')
@@ -827,7 +901,7 @@ def excluir_pessoa(request, id_pessoa):
             nome = rs.getString('NOMECOMPL')
             rs.close()
             pstmt.close()
-            next_url = request.GET.get('next', '')
+            next_url = next_seguro(request, request.GET.get('next', ''))
             return render(request, 'pessoas/confirmar_exclusao.html', {
                 'id_pessoa': id_pessoa,
                 'nome': str(nome) if nome else '',
@@ -837,9 +911,12 @@ def excluir_pessoa(request, id_pessoa):
             rs.close()
             pstmt.close()
             return render(request, 'pessoas/erro.html', {'erro': 'Pessoa não encontrada.'})
-    except Exception as e:
-        return render(request, 'pessoas/erro.html', {'erro': str(e)})
-    
+    except Exception:
+        logger.exception('Erro ao excluir pessoa %s', id_pessoa)
+        return render(request, 'pessoas/erro.html', {
+            'erro': 'Não foi possível excluir a pessoa. Tente novamente.'
+        })
+
 
 
 def buscar_cep_ajax(request):
@@ -873,17 +950,15 @@ def lista_ceps(request):
     """
     from .ceps import pool
 
-    # Parâmetros de filtro
+    # Parâmetros de filtro (page/size invalidos caem no padrao sem 500)
     estado = request.GET.get('estado', '').strip().upper()
     cidade = sem_acentos(request.GET.get('cidade', '').strip().upper())
     logradouro = sem_acentos(request.GET.get('logradouro', '').strip().upper())
-    page = int(request.GET.get('page', 1))
-    size = int(request.GET.get('size', 20))
-    if size > 100:
-        size = 100
+    page = parse_int_param(request.GET.get('page'), 1, minimo=1)
+    size = parse_int_param(request.GET.get('size'), 20, minimo=1, maximo=100)
 
-    conn = pool.get_connection()
     try:
+        conn = pool.get_connection()
         # Montar cláusula WHERE dinâmica
         where_parts = []
         params = []
@@ -954,8 +1029,11 @@ def lista_ceps(request):
         }
         return render(request, 'pessoas/lista_ceps.html', context)
 
-    except Exception as e:
-        return render(request, 'pessoas/erro.html', {'erro': str(e)})
+    except Exception:
+        logger.exception('Erro ao listar CEPs')
+        return render(request, 'pessoas/erro.html', {
+            'erro': 'Não foi possível consultar os CEPs. Tente novamente.'
+        })
 
 
 def exibir_estabelecimento(request, cep):
@@ -991,8 +1069,11 @@ def exibir_estabelecimento(request, cep):
             rs.close()
             pstmt.close()
             return render(request, 'pessoas/erro.html', {'erro': 'CEP não encontrado.'})
-    except Exception as e:
-        return render(request, 'pessoas/erro.html', {'erro': str(e)})  
+    except Exception:
+        logger.exception('Erro ao exibir estabelecimento do CEP %s', cep)
+        return render(request, 'pessoas/erro.html', {
+            'erro': 'Não foi possível consultar o estabelecimento. Tente novamente.'
+        })
 
 
 def chat_pessoas(request):
@@ -1002,17 +1083,17 @@ def chat_pessoas(request):
     from .chat import processar_pergunta
     from .contexto import limpar_conversa
     from django.http import JsonResponse
-    
+
     # Gerar um ID de sessão (usando a sessão do Django)
     session_id = request.session.session_key
     if not session_id:
         request.session.create()
         session_id = request.session.session_key
-    
+
     if request.method == 'POST':
         pergunta = request.POST.get('pergunta', '').strip()
         acao = request.POST.get('acao', '')
-        
+
         # Limpar conversa
         if acao == 'limpar':
             limpar_conversa(session_id)
@@ -1020,20 +1101,40 @@ def chat_pessoas(request):
                 'success': True,
                 'resposta': '🧹 Conversa limpa! Pode começar de novo.'
             })
-        
+
         if not pergunta:
             return JsonResponse({
                 'success': False,
                 'erro': 'Digite uma pergunta.'
             })
-        
+
+        max_chars = limite_config('CHAT_PERGUNTA_MAX_CHARS', 500)
+        if len(pergunta) > max_chars:
+            return JsonResponse({
+                'success': False,
+                'erro': f'Pergunta muito longa (máximo de {max_chars} caracteres).'
+            }, status=400)
+
+        chave_quota = f'chat:{identidade_requisicao(request)}'
+        if not consumir_quota(
+                chave_quota,
+                limite_config('CHAT_RATE_LIMIT', 20),
+                limite_config('CHAT_RATE_WINDOW', 600)):
+            logger.warning('Rate limit do chat atingido: %s', chave_quota)
+            return JsonResponse({
+                'success': False,
+                'erro': 'Muitas perguntas em pouco tempo. Aguarde alguns minutos e tente novamente.'
+            }, status=429)
+
         # Processar a pergunta com contexto
         resultado = processar_pergunta(pergunta, session_id)
-        
+
         return JsonResponse(resultado)
-    
+
     # GET - exibe a página do chat
-    return render(request, 'pessoas/chat.html')  
+    return render(request, 'pessoas/chat.html', {
+        'max_pergunta': limite_config('CHAT_PERGUNTA_MAX_CHARS', 500),
+    })
 
 
 def testar_deepseek(request):
@@ -1043,20 +1144,31 @@ def testar_deepseek(request):
     from django.http import JsonResponse
     from django.conf import settings
     from openai import OpenAI
-    
+
     try:
+        chave_quota = f'testar_deepseek:{identidade_requisicao(request)}'
+        if not consumir_quota(
+                chave_quota,
+                limite_config('TESTAR_DEEPSEEK_RATE_LIMIT', 5),
+                limite_config('TESTAR_DEEPSEEK_RATE_WINDOW', 3600)):
+            logger.warning('Rate limit do testar_deepseek atingido: %s', chave_quota)
+            return JsonResponse({
+                'success': False,
+                'erro': 'Limite de testes atingido. Tente novamente mais tarde.'
+            }, status=429)
+
         if not settings.DEEPSEEK_API_KEY:
             return JsonResponse({
                 'success': False,
                 'erro': 'DEEPSEEK_API_KEY não está configurada no .env'
             })
-        
+
         # Criar cliente com a nova API
         client = OpenAI(
             api_key=settings.DEEPSEEK_API_KEY,
             base_url="https://api.deepseek.com/v1",
         )
-        
+
         # Fazer uma chamada de teste
         response = client.chat.completions.create(
             model="deepseek-chat",
@@ -1066,18 +1178,19 @@ def testar_deepseek(request):
             ],
             max_tokens=10
         )
-        
+
         return JsonResponse({
             'success': True,
             'resposta': response.choices[0].message.content,
             'chave_configurada': True,
             'chave_tamanho': len(settings.DEEPSEEK_API_KEY)
         })
-        
-    except Exception as e:
+
+    except Exception:
+        logger.exception('Erro ao testar conexao com a DeepSeek')
         return JsonResponse({
             'success': False,
-            'erro': str(e),
+            'erro': 'Falha ao testar a conexão com a DeepSeek.',
             'chave_configurada': bool(settings.DEEPSEEK_API_KEY)
         })
 
@@ -1114,13 +1227,64 @@ def health_deep(request):
 
     except Exception as exc:
         ms = int((time.monotonic() - inicio) * 1000)
-        logger.warning('Health deep as400 falhou: %s', exc)
+        logger.warning('Health deep as400 falhou: %s', exc, exc_info=True)
         return JsonResponse({
             'status': 'error',
             'db': 'as400',
-            'erro': str(exc)[:200],
+            'erro': 'Falha ao consultar o AS/400.',
             'ms': ms,
         })
-    
+
+
+class LoginViewComLimite(LoginView):
+    """Login com limite simples de tentativas falhas por IP e por usuario.
+
+    Usa o cache do Django (LocMem), sem dependencia nova. Um login bem-sucedido
+    zera o contador daquele IP+usuario; bloqueios devolvem HTTP 429.
+    """
+
+    def _dados_quota(self, request):
+        ip = obter_ip(request)
+        username = (request.POST.get('username') or '').strip().lower()[:150]
+        chave_ip = f'login:ip:{ip}'
+        chave_usuario = f'login:usuario:{ip}:{username}'
+        return ip, username, chave_ip, chave_usuario
+
+    def post(self, request, *args, **kwargs):
+        ip, username, chave_ip, chave_usuario = self._dados_quota(request)
+        limite_usuario = limite_config('LOGIN_RATE_LIMIT', 10)
+        limite_ip = limite_config('LOGIN_IP_RATE_LIMIT', 50)
+        if (quota_excedida(chave_usuario, limite_usuario)
+                or quota_excedida(chave_ip, limite_ip)):
+            logger.warning(
+                'Login bloqueado por excesso de tentativas: ip=%s usuario=%s',
+                ip, username,
+            )
+            form = self.get_form()
+            return self.render_to_response(
+                self.get_context_data(
+                    form=form,
+                    bloqueio='Muitas tentativas de login. Aguarde alguns minutos e tente novamente.',
+                ),
+                status=429,
+            )
+        return super().post(request, *args, **kwargs)
+
+    def form_invalid(self, form):
+        request = self.request
+        _, username, chave_ip, chave_usuario = self._dados_quota(request)
+        janela = limite_config('LOGIN_RATE_WINDOW', 900)
+        incrementar_quota(chave_ip, janela)
+        if username:
+            incrementar_quota(chave_usuario, janela)
+        return super().form_invalid(form)
+
+    def form_valid(self, form):
+        request = self.request
+        _, username, _, chave_usuario = self._dados_quota(request)
+        if username:
+            limpar_quota(chave_usuario)
+        return super().form_valid(form)
+
 #fim = time.time()
 # print(f"Tempo total: {fim - inicio:.2f}s")

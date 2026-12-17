@@ -204,7 +204,8 @@
             {% csrf_token %}
             <div class="input-group">
                 <input type="text" class="form-control" id="pergunta" 
-                       placeholder="Digite sua pergunta..." required>
+                       placeholder="Digite sua pergunta..." required
+                       maxlength="{{ max_pergunta|default:500 }}">
                 <button type="submit" class="btn btn-primary" id="btnEnviar">
                     <i class="fas fa-paper-plane"></i> Enviar
                 </button>
@@ -273,6 +274,28 @@
 let primeiraMensagem = true;
 
 // ============================================================
+// FUNÇÕES DE ESCAPE (XSS)
+// ============================================================
+function escaparHtml(valor) {
+    const texto = (valor === null || valor === undefined) ? '' : String(valor);
+    return texto.replace(/[&<>"']/g, function (caractere) {
+        return {
+            '&': '&amp;',
+            '<': '&lt;',
+            '>': '&gt;',
+            '"': '&quot;',
+            "'": '&#39;'
+        }[caractere];
+    });
+}
+
+function formatarComQuebras(texto) {
+    // Escapa primeiro e só depois troca as quebras por <br>, para que
+    // nenhum HTML vindo da pergunta/SQL/resposta vire marcação.
+    return escaparHtml(texto).replace(/\r\n|\r|\n/g, '<br>');
+}
+
+// ============================================================
 // FUNÇÃO: Adicionar mensagem ao chat
 // ============================================================
 function adicionarMensagem(texto, tipo) {
@@ -287,21 +310,19 @@ function adicionarMensagem(texto, tipo) {
     
     if (tipo === 'user') {
         div.className = 'message-user';
-        div.innerHTML = '<strong>👤 Você:</strong><br>' + texto;
+        div.innerHTML = '<strong>👤 Você:</strong><br>' + formatarComQuebras(texto);
     } else if (tipo === 'sql') {
         div.className = 'message-sql';
-        div.innerHTML = '<strong>📊 SQL executado:</strong><br><pre style="margin:5px 0 0 0; white-space:pre-wrap; word-break:break-all;">' + texto + '</pre>';
+        div.innerHTML = '<strong>📊 SQL executado:</strong><br><pre style="margin:5px 0 0 0; white-space:pre-wrap; word-break:break-all;">' + escaparHtml(texto) + '</pre>';
     } else if (tipo === 'system') {
         div.className = 'message-system';
-        div.innerHTML = 'ℹ️ ' + texto;
+        div.textContent = 'ℹ️ ' + ((texto === null || texto === undefined) ? '' : String(texto));
     } else if (tipo === 'quantidade') {
         div.className = 'message-quantidade';
-        div.innerHTML = '📊 ' + texto;
+        div.textContent = '📊 ' + ((texto === null || texto === undefined) ? '' : String(texto));
     } else {
         div.className = 'message-bot';
-        // Quebrar linhas
-        const textoFormatado = texto.replace(/\n/g, '<br>');
-        div.innerHTML = '<strong>🤖 IA:</strong><br>' + textoFormatado;
+        div.innerHTML = '<strong>🤖 IA:</strong><br>' + formatarComQuebras(texto);
     }
     
     container.appendChild(div);
